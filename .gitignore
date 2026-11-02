@@ -1,0 +1,13 @@
+# 本地 Cookie，切勿提交到仓库
+cookie.txt
+
+# 运行产物
+summary.txt
+run.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store

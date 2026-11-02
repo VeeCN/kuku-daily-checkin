@@ -1,0 +1,702 @@
+#!/usr/bin/env python3
+"""库库 30 天签到助手: 签到 → 补签 → 做任务 → 抽奖。
+
+    python3 scripts/kuku.py
+
+Cookie 取环境变量 KUKU_COOKIE, 没有则读项目根目录 cookie.txt。
+"""
+
+import base64
+import json
+import os
+import pathlib
+import random
+import re
+import sys
+import time
+import unicodedata
+import urllib.parse
+import uuid
+
+import requests
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+BASE = "https://kuku.baidu.com"
+TID = "291651792210"  # 活动 tid
+LOTTERY_TID = "652831792323"  # 抽奖 tid
+APP_ID = 123971023
+CLIENTTYPE = 400
+VERSION = "1.6.32"
+CHANNEL = "chunlei"
+DELAY = (4.0, 9.0)
+COOKIE_FILE = ROOT / "cookie.txt"
+SUMMARY_FILE = ROOT / "summary.txt"
+
+
+GENFLOW_QUERY = {
+    "clienttype": CLIENTTYPE,
+    "app_id": APP_ID,
+    "web": 1,
+    "channel": CHANNEL,
+    "version": VERSION,
+}
+
+# AntiRequest 反作弊 (前端 HtjConfig.urlMap): 这三个接口需携带 jsToken/ev/jt。
+# 已签到时的 already signed 不代表省略 jt 也能完成首次签到。
+HTJ_AID = 15459
+HTJ_EV = {
+    "/act/v2/kukuai30/signin": "sign",
+    "/act/v2/kukuai30/claimreward": "reward",
+    "/act/v2/component/lottery/lotterycommit": "lottery",
+}
+
+# task_type -> (完成方式, 说明)
+AUTO_TASKS = {
+    "249": ("chat", "与库库聊聊热门话题"),
+    "259": ("chat", "召唤任意专家并发起对话"),
+    "251": ("knowledge", "浏览10s知识广场"),
+}
+# 需真人/客户端/网盘操作, 跳过
+MANUAL_TASKS = {
+    "250": "需好友通过邀请链接对话",
+    "252": "需新用户下载登录库库PC端",
+    "260": "需在客户端导入网盘文件",
+    "261": "需在客户端上传本地文件",
+    "263": "需下载并登录库库PC客户端",
+}
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
+    ),
+    "Origin": BASE,
+    "Referer": f"{BASE}/operation/activitys/kukuPcSignAct/main",
+    "X-Requested-With": "XMLHttpRequest",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+}
+
+# 运行结果汇总, 供 workflow 输出
+RESULT = {
+    "account": [],
+    "sign": None,
+    "claims": [],
+    "tasks": [],
+    "lottery": [],
+    "errors": [],
+    "fatal": None,
+}
+
+
+# 输出
+class C:
+    """ANSI 着色, 非 tty 自动关闭。"""
+
+    on = sys.stdout.isatty()
+    G = "\033[32m" if on else ""
+    Y = "\033[33m" if on else ""
+    R = "\033[31m" if on else ""
+    D = "\033[2m" if on else ""
+    B = "\033[1m" if on else ""
+    X = "\033[0m" if on else ""
+
+
+def width(s):
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
+
+
+def pad(s, n):
+    return s + " " * max(0, n - width(s))
+
+
+def banner():
+    line = "库库 30 天签到助手"
+    print(f"\n{C.B}╭{'─' * (width(line) + 4)}╮{C.X}")
+    print(f"{C.B}│  {line}  │{C.X}")
+    print(f"{C.B}╰{'─' * (width(line) + 4)}╯{C.X}")
+
+
+def section(name):
+    print(f"\n{C.B}▌ {name}{C.X}")
+    RESULT.setdefault("sections", []).append(name)
+
+
+def ok(msg):
+    print(f"  {C.G}✓{C.X} {msg}")
+
+
+def skip(msg):
+    print(f"  {C.D}·{C.X} {C.D}{msg}{C.X}")
+
+
+def bad(msg):
+    print(f"  {C.R}✗{C.X} {msg}")
+    RESULT["errors"].append(str(msg))
+
+
+def kv(label, value, w=10):
+    print(f"  {C.D}{pad(label, w)}{C.X} {value}")
+
+
+class Kuku:
+    def __init__(self, cookie):
+        self.s = requests.Session()
+        self.s.headers.update(HEADERS)
+        self.s.headers["Cookie"] = cookie
+        self._js_token = None
+        self._acct = None
+
+    def account(self):
+        if self._acct is None:
+            r = self.s.get(
+                f"{BASE}/api/genflowpro/common/userreport",
+                params=dict(GENFLOW_QUERY, referrer=BASE),
+                timeout=20,
+            )
+            d = (self._json(r).get("data")) or {}
+            self._acct = {
+                "bdstoken": d.get("bdstoken") or "",
+                "uinfo": d.get("uinfo") or "",
+                "uk": d.get("uk") or 0,
+            }
+        return self._acct
+
+    def anti(self, ev):
+        """AntiRequest 反作弊参数, 缺失即被判账号异常(errno 8001)。"""
+        return {
+            "hjs": 1,
+            "aid": HTJ_AID,
+            "ev": ev,
+            "js_env": "h5",
+            "app": "universe",
+            "clienttype": CLIENTTYPE,
+            "jsToken": self.js_token(),
+            "jt": self.jt(),
+        }
+
+    def jt(self):
+        """复现前端 xaf 在 dfxaf3 加载失败时使用的 v30 编码。"""
+        # shortcut: 仅实现 v30 回退格式，服务端停用时接入完整 xaf。
+        bid = f"0x1x{random.randrange(1_000_000_000, 10_000_000_000)}"
+        raw = (
+            f"{bid}|{self.s.headers['Referer']}|{int(time.time() * 1000)}"
+            "|dfxaf3 failed to load"
+        )
+        encoded = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+        chars = []
+        for i, ch in enumerate(encoded):
+            n = ord(ch)
+            if 41 <= n <= 122:
+                n += i % 32
+                if n > 122:
+                    n -= 82
+            chars.append(chr(n))
+        return "30$CODED--v30" + "".join(chars)
+
+    def act(self, path, params=None):
+        q = dict(params or {})
+        if path in HTJ_EV:
+            q.update(self.anti(HTJ_EV[path]))
+        r = self.s.post(
+            f"{BASE}{path}",
+            params=q,
+            json={},
+            headers={"Content-Type": "application/json;charset=UTF-8"},
+            timeout=20,
+        )
+        return self._json(r)
+
+    def genflow(self, path, body=None, extra=None):
+        q = dict(GENFLOW_QUERY)
+        q.update(self.account())
+        if extra:
+            q.update(extra)
+        r = self.s.post(
+            f"{BASE}{path}",
+            params=q,
+            json=body or {},
+            headers={"Content-Type": "application/json"},
+            timeout=20,
+        )
+        return self._json(r)
+
+    @staticmethod
+    def _json(r):
+        try:
+            return r.json()
+        except ValueError:
+            return {"_http": r.status_code, "_text": r.text[:300]}
+
+    def form(self, path, data):
+        r = self.s.post(
+            f"{BASE}{path}",
+            data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=20,
+        )
+        return self._json(r)
+
+    def lottery_cnt(self):
+        return self.form(
+            "/act/v2/component/lottery/homeinfo",
+            {"tid": LOTTERY_TID, "action": "lottery_cnt", "comp_ver": "2"},
+        )
+
+    def lottery_draw(self, cnt=1):
+        """抽奖, GET 请求, cnt 为一次抽几个。"""
+        q = {"tid": LOTTERY_TID, "cnt": cnt}
+        q.update(self.anti("lottery"))
+        return self._json(
+            self.s.get(
+                f"{BASE}/act/v2/component/lottery/lotterycommit",
+                params=q,
+                timeout=20,
+            )
+        )
+
+    def homepage(self):
+        return self.act("/act/v2/kukuai30/homepage", {"tid": TID})
+
+    def signin(self):
+        return self.act("/act/v2/kukuai30/signin", {"tid": TID})
+
+    def claimreward(self, day):
+        return self.act("/act/v2/kukuai30/claimreward", {"tid": TID, "day": day})
+
+    def makeuptask(self, date, platform="web"):
+        return self.act(
+            "/act/v2/kukuai30/makeuptask",
+            {"tid": TID, "date": date, "platform": platform},
+        )
+
+    def tasklist(self, task_from="kuku_signin_30_web"):
+        r = self.s.get(
+            f"{BASE}/api/taskscore/tasklist",
+            params={"task_from": task_from},
+            timeout=20,
+        )
+        return self._json(r)
+
+    def js_token(self):
+        if self._js_token:
+            return self._js_token
+        j = self._json(
+            self.s.get(f"{BASE}/operation/activitys/api/getJsToken", timeout=20)
+        )
+        raw = urllib.parse.unquote((j.get("data") or {}).get("jsToken") or "")
+        m = re.search(r'fn\(\s*"([^"]+)"\s*\)', raw)
+        self._js_token = m.group(1) if m else ""
+        return self._js_token
+
+    def task_complete(self, task_from, event_type, task_id_str, session_id=None):
+        body = {
+            "task_from": task_from,
+            "event_type": event_type,
+            "task_id_str": task_id_str,
+            "app_id": APP_ID,
+            "clienttype": CLIENTTYPE,
+            "version": VERSION,
+        }
+        if session_id:
+            body["session_id"] = session_id
+        return self.genflow(
+            "/api/genflowpro/activity/taskcomplete",
+            body,
+            extra={"jsToken": self.js_token()},
+        )
+
+    def randomquery(self, task_from):
+        return self.genflow(
+            "/api/genflowpro/activity/randomquery", {"task_from": task_from}
+        )
+
+    def new_chat(self):
+        """建会话并发一条真实话题消息; 返回 {session_id, client_session_id}。"""
+        d = (
+            self.genflow(
+                "/wenchain/genflow/idallochstr",
+                {"channel": "kuku_web_genflowpro_v1", "gen_type": 3},
+            ).get("data")
+        ) or {}
+        session_id, reply_id = d.get("chat_id"), d.get("query_id")
+        if not session_id:
+            return None
+        text = (
+            (self.randomquery("kuku_signin_30_makeup").get("data") or {}).get("query")
+        ) or "你好"
+        client_sid = str(uuid.uuid4())
+        rich = [
+            {
+                "id": "textId",
+                "version": "1.0",
+                "type": "text",
+                "text": text,
+                "data": {"content": text},
+            }
+        ]
+        show_text = json.dumps(
+            {
+                "skills": [],
+                "experts": [],
+                "model_name": "auto",
+                "model_display_name": "Auto",
+                "think_mode": 3,
+                "richInputContent": [{"type": "text", "text": text}],
+                "fileInfo": [],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        acct = self.account()
+        added = {
+            "client_session_id": client_sid,
+            "permission_type": 0,
+            "clienttype": CLIENTTYPE,
+            "app_id": APP_ID,
+            "web": 1,
+            "channel": CHANNEL,
+            "version": VERSION,
+            "bdstoken": acct["bdstoken"],
+            "uinfo": acct["uinfo"],
+            "uk": acct["uk"],
+            "report_channel": CHANNEL,
+            "report_source": "",
+        }
+        body = {
+            "type": "message",
+            "sub_type": "chat_create",
+            "client_session_id": client_sid,
+            "session_id": session_id,
+            "reply_id": reply_id,
+            "uk": "",
+            "cid": 0,
+            "channel": "kuku_web_genflowpro_v1",
+            "device_type": CLIENTTYPE,
+            "created_at": int(time.time() * 1000),
+            "msg_type": 1,
+            "sync_type": 0,
+            "sync_id": "",
+            "v": "cd1755270722192e4536f605",
+            "data": {
+                "project_type": 1,
+                "text": text,
+                "rich_input_params": rich,
+                "fsid": [],
+                "quotes": [],
+                "skills": [],
+                "experts": [],
+                "model_name": "auto",
+                "model_display_name": "Auto",
+                "think_mode": 3,
+                "show_text": show_text,
+                "premake_data": {},
+                "custom_instructions": "",
+                "memory_sign": True,
+                "skill_dig_sign": True,
+                "client_added": json.dumps(
+                    added, ensure_ascii=False, separators=(",", ":")
+                ),
+            },
+        }
+        r = self.genflow("/wenchain/genflowpro/sendmsg", body)
+        if (r.get("status") or {}).get("code") != 0:
+            return None
+        return {"session_id": session_id, "client_session_id": client_sid}
+
+    def delete_session(self, session_id, client_session_id=None):
+        return self.genflow(
+            "/api/genflowpro/workspace/deletesession",
+            {
+                "session_id": session_id,
+                "client_session_id": client_session_id or str(uuid.uuid4()),
+            },
+        )
+
+    def browse_knowledge(self, times=3, interval=1.0):
+        for _ in range(times):
+            self.s.get(
+                f"{BASE}/api/kukuknowledge/feed", params=dict(GENFLOW_QUERY), timeout=20
+            )
+            time.sleep(interval)
+
+
+def wait(tag):
+    d = random.uniform(*DELAY)
+    print(f"  {C.D}· 等待 {d:.1f}s ({tag}){C.X}")
+    time.sleep(d)
+
+
+def _cleanup_tail(k, sess):
+    if not sess:
+        return ""
+    ok_del = k.delete_session(sess["session_id"], sess["client_session_id"]).get("errno") == 0
+    return " · 会话已清理" if ok_del else " · 会话清理失败"
+
+
+def do_sign(k, home):
+    section("每日签到")
+    if home.get("signed_today"):
+        ok("今日已签到，跳过")
+        RESULT["sign"] = "already"
+        return
+    r = k.signin()
+    if r.get("errno") == 0:
+        ok(f"签到成功: {json.dumps(r, ensure_ascii=False)[:120]}")
+        RESULT["sign"] = "ok"
+    else:
+        bad(f"签到失败: {r.get('show_msg') or r}")
+        RESULT["sign"] = "fail"
+
+
+def do_claim(k, home):
+    section("领取连签奖励")
+    days = int(home.get("continuous_days") or 0)
+    targets = []
+    for a in home.get("continuous_awards") or []:
+        d = int(a.get("day") or 0)
+        st = int(a.get("state") or 0)
+        # 前端口径: state=2 已领, state=1 可领, state=0 但已连签到该天数也可领
+        if st == 2:
+            continue
+        if st == 1 or days >= d:
+            targets.append((d, a.get("prize") or ""))
+    if not targets:
+        skip("没有可领取的连签奖励")
+        return
+    for d, prize in targets:
+        wait(f"领取连签 {d} 天奖励")
+        r = k.claimreward(d)
+        if r.get("errno") == 0:
+            ok(f"连签 {d} 天 {pad(prize, 16)} 领取成功")
+            RESULT["claims"].append(f"连签{d}天 {prize} 已领")
+        else:
+            bad(f"连签 {d} 天领取失败: {r.get('show_msg') or r.get('errno')}")
+
+
+def do_makeup(k, home):
+    section("补签")
+    dates = home.get("makeup_dates") or []
+    if not dates:
+        skip("没有可补签的日期")
+        return
+    for d in dates:
+        wait(f"补签 {d}")
+        t = k.makeuptask(d)
+        task = (t.get("data") or {}).get("task") or {}
+        if t.get("errno") != 0 or not task:
+            bad(f"{d} 取任务失败: {t.get('show_msg') or t.get('errno')}")
+            continue
+        ttype = str(task.get("task_type"))
+        label = task.get("task_name") or ttype
+        task_from = task.get("task_from") or "kuku_signin_30_makeup"
+        sess = None
+        if ttype == "251":
+            k.browse_knowledge()
+            r = k.task_complete(
+                task_from, "VIEW_KNOWLEDGE_SQUARE", task.get("task_id_str")
+            )
+        else:
+            sess = k.new_chat()
+            if not sess:
+                bad(f"{d} 建会话失败")
+                continue
+            r = k.task_complete(
+                task_from,
+                "CONVERSATION_DAILY_TASK",
+                task.get("task_id_str"),
+                session_id=sess["session_id"],
+            )
+        if r.get("errno") == 0:
+            ok(f"{d}  {pad(label, 24)} 核销成功{_cleanup_tail(k, sess)}")
+            RESULT["tasks"].append(f"补签{d} {label} 成功")
+        else:
+            bad(
+                f"{d}  {pad(label, 24)} 核销失败: {r.get('show_msg') or r.get('errno')}"
+            )
+
+
+def do_tasks(k):
+    section("做任务")
+    j = k.tasklist()
+    if j.get("errno") != 0:
+        bad(f"拉取任务列表失败: {j}")
+        return
+    for t in j["result"]["list"]:
+        ttype = str(t["task_type"])
+        name = t.get("task_name") or ttype
+        done, cap = t.get("task_finish_count", 0), t.get("task_count_max", 1)
+        if ttype not in AUTO_TASKS:
+            skip(
+                f"{pad(name, 26)} {done}/{cap}  {MANUAL_TASKS.get(ttype, '需人工完成')}"
+            )
+            continue
+        if done >= cap:
+            skip(f"{pad(name, 26)} {done}/{cap}  已完成")
+            continue
+        kind = AUTO_TASKS[ttype][0]
+        for i in range(done, cap):
+            wait(f"任务 {name}")
+            sess = None
+            if kind == "knowledge":
+                k.browse_knowledge()
+                r = k.task_complete(
+                    "kuku_signin_30_web", "VIEW_KNOWLEDGE_SQUARE", t["task_id_str"]
+                )
+            else:
+                sess = k.new_chat()
+                if not sess:
+                    bad(f"{pad(name, 26)} 建会话失败")
+                    break
+                r = k.task_complete(
+                    "kuku_signin_30_web",
+                    "CONVERSATION_DAILY_TASK",
+                    t["task_id_str"],
+                    session_id=sess["session_id"],
+                )
+            if r.get("errno") == 0:
+                ok(f"{pad(name, 26)} {i}/{cap} → {i + 1}/{cap}{_cleanup_tail(k, sess)}")
+                RESULT["tasks"].append(f"{name} {i + 1}/{cap}")
+            else:
+                bad(f"{pad(name, 26)} 上报失败: {r.get('show_msg') or r.get('errno')}")
+                break
+
+
+def do_lottery(k):
+    section("抽奖")
+    cnt = (k.lottery_cnt().get("data") or {}).get("lottery_cnt", 0)
+    if not cnt:
+        skip("没有可用的抽奖次数")
+        return
+    for i in range(cnt):
+        wait(f"抽奖 {i + 1}/{cnt}")
+        r = k.lottery_draw(1)
+        if r.get("errno") != 0:
+            bad(f"第 {i + 1} 次失败: {r.get('show_msg') or r.get('errno')}")
+            break
+        for item in r.get("data") or []:
+            gift = item.get("gift") or {}
+            if item.get("hit"):
+                desc = gift.get("goods_description") or ""
+                name = gift.get("title") or "中奖"
+                ok(f"第 {i + 1}/{cnt} 次: {name}{' · ' + desc if desc else ''}")
+                RESULT["lottery"].append(f"{name}{(' ' + desc) if desc else ''}")
+            else:
+                skip(f"第 {i + 1}/{cnt} 次: 未中奖")
+
+
+def load_cookie():
+    env = os.environ.get("KUKU_COOKIE")
+    if env and env.strip():
+        return env.strip()
+    if COOKIE_FILE.exists():
+        txt = COOKIE_FILE.read_text(encoding="utf-8").strip()
+        if txt:
+            return txt
+    raise SystemExit(f"未找到 cookie: 设置环境变量 KUKU_COOKIE, 或写入 {COOKIE_FILE}")
+
+
+def write_summary():
+    lines = []
+    if RESULT["account"]:
+        lines.append("**账号状态**")
+        for k_, v_ in RESULT["account"]:
+            lines.append(f"- {k_}: {v_}")
+    a = RESULT["sign"]
+    if a == "ok":
+        lines.append("- 签到: ✅ 成功")
+    elif a == "already":
+        lines.append("- 签到: 🔄 今日已签")
+    elif a == "fail":
+        lines.append("- 签到: ❌ 失败")
+    if RESULT["claims"]:
+        lines.append("- 连签奖励: " + "；".join(RESULT["claims"]))
+    if RESULT["tasks"]:
+        lines.append("- 任务: " + "；".join(RESULT["tasks"]))
+    if RESULT["lottery"]:
+        lines.append("- 抽奖: " + "；".join(RESULT["lottery"]))
+    elif a is not None:
+        lines.append("- 抽奖: 无中奖或无可抽次数")
+    if RESULT["errors"]:
+        lines.append("- 错误: " + "；".join(RESULT["errors"][:8]))
+    out = "\n".join(lines) or "本次运行无结果输出"
+    try:
+        SUMMARY_FILE.write_text(out, encoding="utf-8")
+    except Exception:
+        pass
+    return out
+
+
+def main():
+    t0 = time.time()
+    banner()
+    try:
+        k = Kuku(load_cookie())
+    except SystemExit as e:
+        RESULT["fatal"] = str(e)
+        print(f"{C.R}{e}{C.X}")
+        write_summary()
+        sys.exit(1)
+
+    try:
+        home = (k.homepage().get("data")) or {}
+    except Exception as e:
+        home = {}
+        RESULT["fatal"] = f"获取首页数据异常: {e}"
+
+    if not home:
+        bad("获取账号状态失败: Cookie 可能已失效或接口异常")
+        RESULT["fatal"] = RESULT["fatal"] or "首页数据为空, Cookie 可能失效"
+    else:
+        section("账号状态")
+        kv("今日签到", "已签" if home.get("signed_today") else "未签")
+        kv("连签天数", f"{home.get('continuous_days', 0)} 天")
+        kv("累计签到", f"{home.get('total_days', 0)} 天")
+        kv("可补签", "、".join(home.get("makeup_dates") or []) or "无")
+        kv(
+            "下一档奖励",
+            f"{home.get('next_reward_award') or '-'} (还需 {home.get('next_reward_days', 0)} 天)",
+        )
+        RESULT["account"] = [
+            ("今日签到", "已签" if home.get("signed_today") else "未签"),
+            ("连签天数", f"{home.get('continuous_days', 0)} 天"),
+            ("累计签到", f"{home.get('total_days', 0)} 天"),
+        ]
+        for step_name, step_fn in [
+            ("每日签到", lambda: do_sign(k, home)),
+            ("领取连签奖励", lambda: do_claim(k, home)),
+            ("补签", lambda: do_makeup(k, home)),
+            ("做任务", lambda: do_tasks(k)),
+            ("抽奖", lambda: do_lottery(k)),
+        ]:
+            try:
+                step_fn()
+            except Exception as e:
+                bad(f"{step_name}异常: {e}")
+
+    try:
+        home2 = (k.homepage().get("data")) or {}
+    except Exception:
+        home2 = {}
+    if home2:
+        section("结果")
+        kv("今日签到", "已签" if home2.get("signed_today") else "未签")
+        kv("连签天数", f"{home2.get('continuous_days', 0)} 天")
+        kv("可补签", "、".join(home2.get("makeup_dates") or []) or "无")
+        RESULT["account_after"] = (
+            "已签" if home2.get("signed_today") else "未签"
+        )
+
+    summary = write_summary()
+    print(f"\n{C.B}▌ 汇总{C.X}\n{summary}")
+    print(f"\n  {C.D}耗时 {time.time() - t0:.1f}s{C.X}\n")
+
+    # 核心判定: 最终未签到 => 非零退出, 让 Actions 变红
+    final_signed = bool(home2.get("signed_today")) if home2 else False
+    if RESULT["fatal"] or not final_signed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
