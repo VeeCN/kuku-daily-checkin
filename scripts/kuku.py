@@ -463,16 +463,15 @@ def do_sign(k, home):
 
 def do_claim(k, home):
     section("领取连签奖励")
-    days = int(home.get("continuous_days") or 0)
+    # 以服务端 continuous_awards 的 state 为准, 不再依赖语义不明的 continuous_days
     targets = []
     for a in home.get("continuous_awards") or []:
         d = int(a.get("day") or 0)
         st = int(a.get("state") or 0)
-        # 前端口径: state=2 已领, state=1 可领, state=0 但已连签到该天数也可领
-        if st == 2:
+        # state=2 已领, state=1 可领
+        if st != 1:
             continue
-        if st == 1 or days >= d:
-            targets.append((d, a.get("prize") or ""))
+        targets.append((d, a.get("prize") or ""))
     if not targets:
         skip("没有可领取的连签奖励")
         return
@@ -662,8 +661,6 @@ def main():
     else:
         section("账号状态")
         kv("今日签到", "已签" if home.get("signed_today") else "未签")
-        kv("连签天数", f"{home.get('continuous_days', 0)} 天")
-        kv("累计签到", f"{home.get('total_days', 0)} 天")
         kv("可补签", "、".join(home.get("makeup_dates") or []) or "无")
         kv(
             "下一档奖励",
@@ -671,8 +668,10 @@ def main():
         )
         RESULT["account"] = [
             ("今日签到", "已签" if home.get("signed_today") else "未签"),
-            ("连签天数", f"{home.get('continuous_days', 0)} 天"),
-            ("累计签到", f"{home.get('total_days', 0)} 天"),
+            (
+                "下一档奖励",
+                f"{home.get('next_reward_award') or '-'} (还需 {home.get('next_reward_days', 0)} 天)",
+            ),
         ]
         for step_name, step_fn in [
             ("每日签到", lambda: do_sign(k, home)),
@@ -693,11 +692,19 @@ def main():
     if home2:
         section("结果")
         kv("今日签到", "已签" if home2.get("signed_today") else "未签")
-        kv("连签天数", f"{home2.get('continuous_days', 0)} 天")
         kv("可补签", "、".join(home2.get("makeup_dates") or []) or "无")
-        RESULT["account_after"] = (
-            "已签" if home2.get("signed_today") else "未签"
+        kv(
+            "下一档奖励",
+            f"{home2.get('next_reward_award') or '-'} (还需 {home2.get('next_reward_days', 0)} 天)",
         )
+        # 用运行后的真实状态覆盖, 避免汇总显示运行前的旧值
+        RESULT["account"] = [
+            ("今日签到", "已签" if home2.get("signed_today") else "未签"),
+            (
+                "下一档奖励",
+                f"{home2.get('next_reward_award') or '-'} (还需 {home2.get('next_reward_days', 0)} 天)",
+            ),
+        ]
 
     summary = write_summary()
     print(f"\n{C.B}▌ 汇总{C.X}\n{summary}")
