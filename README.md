@@ -36,7 +36,7 @@
 
 ## 输出说明
 
-- **Actions Summary**：每次运行都会生成签到结果摘要
+- **Actions Summary**：每次运行都会生成签到结果摘要（今日签到 / 下一档奖励 / 任务 / 抽奖）
 - **Server酱推送**：配置 SendKey 后，推送标题为 `库库签到成功` / `库库签到异常(退出码)`
 - **Artifact**：保留最近 7 天的 `run.log` 与 `summary.txt`
 
@@ -49,6 +49,31 @@
 | 251 | 浏览 10s 知识广场 | ✅ 自动 |
 | 250 / 252 / 260 / 261 / 263 | 邀请 / 客户端 / 网盘类 | ⏭️ 跳过（需人工） |
 
+## 反作弊参数说明（重要）
+
+签到 / 领奖 / 抽奖三个接口需要携带 AntiRequest 参数 `hjs / aid / ev / js_env / app / clienttype / jt`，否则返回 `errno 8001 账号异常`。
+
+### jsToken 的处理
+
+服务端 `/operation/activitys/api/getJsToken` 目前返回 `{"jsToken": null}`。
+
+前端逻辑为：
+
+```javascript
+jsTokenStringFn = res && res.data && res.data.jsToken;
+jsTokenStringFn && eval(decodeURIComponent(jsTokenStringFn));
+```
+
+即 **token 为 null 时整个参数不会出现在请求里**。
+
+因此脚本采用：**有值才传 `jsToken`，无值则完全省略该参数**。曾经传空串 `jsToken=` 会导致 8001。
+
+### jt 的处理
+
+`jt` 使用 v30 编码格式（`30$CODED--v30` + 逐字符偏移的 base64）。
+
+⚠️ 不要在原文里写入 `dfxaf3 failed to load` 之类的失败痕迹，会被风控识别为非真实浏览器环境。
+
 ## 失败兜底
 
 | 机制 | 说明 |
@@ -60,6 +85,16 @@
 | 真实退出码 | 最终未签到 → 退出码 1 → Actions 变红 |
 | 并发锁 | `concurrency` 防止定时与手动同时运行 |
 | 日志留存 | Artifact 保存 7 天，便于回溯 |
+
+## 字段语义说明
+
+活动返回的 `continuous` / `total_days` 字段**语义未被验证**，与签到日历亮格数量并不一致，因此脚本不再将其展示为「连签天数」。
+
+对外展示统一使用活动方自己的口径：
+
+- `signed_today`：今日是否已签（布尔，可靠）
+- `next_reward_award` / `next_reward_days`：下一档奖励及还需天数（可靠）
+- `continuous_awards[].state`：`1` 可领、`2` 已领（可靠）
 
 ## 本地运行
 
