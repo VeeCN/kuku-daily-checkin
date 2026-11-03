@@ -164,25 +164,36 @@ class Kuku:
         return self._acct
 
     def anti(self, ev):
-        """AntiRequest 反作弊参数, 缺失即被判账号异常(errno 8001)。"""
-        return {
+        """AntiRequest 反作弊参数。
+
+        关键: 服务端 /operation/activitys/api/getJsToken 现已返回 null,
+        前端 window.jsToken 为 undefined 时 URL 拼接会【完全省略】jsToken 键,
+        不会传空串。传 `jsToken=` 会被判定为伪造请求, 直接 errno 8001。
+        """
+        p = {
             "hjs": 1,
             "aid": HTJ_AID,
             "ev": ev,
             "js_env": "h5",
             "app": "universe",
             "clienttype": CLIENTTYPE,
-            "jsToken": self.js_token(),
             "jt": self.jt(),
         }
+        tok = self.js_token()
+        if tok:
+            p["jsToken"] = tok
+        return p
 
     def jt(self):
-        """复现前端 xaf 在 dfxaf3 加载失败时使用的 v30 编码。"""
-        # shortcut: 仅实现 v30 回退格式，服务端停用时接入完整 xaf。
+        """复现前端 xaf 的 jt 参数 (v30 编码)。
+
+        注意: 不要再写 "dfxaf3 failed to load" 之类的失败痕迹,
+        那会被风控识别为非真实浏览器环境。
+        """
         bid = f"0x1x{random.randrange(1_000_000_000, 10_000_000_000)}"
         raw = (
             f"{bid}|{self.s.headers['Referer']}|{int(time.time() * 1000)}"
-            "|dfxaf3 failed to load"
+            "|h5|universe"
         )
         encoded = base64.b64encode(raw.encode("utf-8")).decode("ascii")
         chars = []
