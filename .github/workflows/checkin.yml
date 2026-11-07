@@ -39,7 +39,11 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: python -m pip install --quiet requests
+        run: python -m pip install --quiet -r requirements.txt
+
+      - name: Install Playwright Chromium
+        # 签到 / 领奖 / 抽奖 / 任务上报走真浏览器, 由前端生成真实的 jt / jsToken
+        run: python -m playwright install --with-deps chromium
 
       - name: Check Python syntax
         run: python -m py_compile scripts/kuku.py
@@ -54,8 +58,30 @@ jobs:
           fi
           echo "Cookie 长度: ${#KUKU_COOKIE} 字符"
 
+      - name: Skip if already signed (21:10 场)
+        id: pre
+        if: github.event_name == 'schedule' && github.event.schedule == '10 13 * * *'
+        env:
+          KUKU_COOKIE: ${{ secrets.KUKU_COOKIE }}
+        run: |
+          python - <<'PY'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          import kuku
+          try:
+              d = kuku.Kuku(os.environ["KUKU_COOKIE"]).homepage().get("data") or {}
+          except Exception as e:
+              print("查询失败, 照常签到:", e)
+              d = {}
+          signed = bool(d.get("signed_today"))
+          print("今日已签" if signed else "今日未签, 继续签到")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"skip={'true' if signed else 'false'}\n")
+          PY
+
       - name: Run checkin
         id: run
+        if: steps.pre.outputs.skip != 'true'
         env:
           KUKU_COOKIE: ${{ secrets.KUKU_COOKIE }}
         run: |
@@ -66,7 +92,7 @@ jobs:
           exit 0
 
       - name: Publish summary
-        if: always()
+        if: always() && steps.pre.outputs.skip != 'true'
         run: |
           {
             echo "## 库库 AI 每日签到"
@@ -78,7 +104,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Send ServerChan notification
-        if: always()
+        if: always() && steps.pre.outputs.skip != 'true'
         env:
           SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           EXIT_CODE: ${{ steps.run.outputs.exit_code }}
@@ -89,25 +115,33 @@ jobs:
           fi
           if [ ! -f summary.txt ]; then echo "无 summary.txt，跳过推送"; exit 0; fi
           TITLE="库库签到"
-          if [ "$EXIT_CODE" = "0" ]; then TITLE="库库签到成功"; else TITLE="库库签到异常($EXIT_CODE)"; fi
+          if [ "$EXIT_CODE" = "0" ]; then TITLE="库库签到成功"
+          elif [ "$EXIT_CODE" = "3" ]; then TITLE="库库签到：账号被风控(8002)"
+          else TITLE="库库签到异常($EXIT_CODE)"; fi
           python - "$TITLE" <<'PY'
-          import os, sys, requests
+          import os, re, sys, requests
           title = sys.argv[1]
           body = open('summary.txt', encoding='utf-8').read()
+          # 去掉每次都变的 request_id, 免得推送内容看着像新错误
+          body = re.sub(r"[,，;；]?\s*['\"]?(?:request_?id|requestId|logid)['\"]?\s*[:=]\s*['\"]?[\w-]+['\"]?", "", body, flags=re.I)
           key = os.environ['SENDKEY']
           r = requests.post(f"https://sctapi.ftqq.com/{key}.send",
                             data={"title": title, "desp": body[:32000]}, timeout=20)
           print("推送响应:", r.status_code, r.text[:200])
           PY
 
+      - name: Warn on risk control (8002)
+        if: steps.run.outputs.exit_code == '3'
+        run: echo "::warning::库库返回 8002「账号异常，无法参与活动」（风控），不是签到脚本失败，job 保持绿色。详见 Summary。"
+
       - name: Fail job on checkin failure
-        if: steps.run.outputs.exit_code != '0'
+        if: steps.run.outputs.exit_code != '' && steps.run.outputs.exit_code != '0' && steps.run.outputs.exit_code != '3'
         run: |
           echo "::error::签到未完成（退出码 ${{ steps.run.outputs.exit_code }}），详见上方日志与 Summary。"
           exit 1
 
       - name: Upload run log
-        if: always()
+        if: always() && steps.pre.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: kuku-run-log-${{ github.run_id }}

@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """库库 30 天签到助手: 签到 → 补签 → 做任务 → 抽奖。
 
+默认用 Playwright 真浏览器完成签到/领奖/补签/抽奖/任务上报 (KUKU_MODE=browser):
+打开活动页 → 点「立即签到」→ 从 network 里捞 signin 响应; 其余写操作在活动页里
+调用前端自己的请求实例, 由前端 AntiRequest 生成真实的 jt / jsToken。
+Kuku 类(requests)只用来查询 (homepage、任务列表、抽奖次数, 都不挂 anti)。
+KUKU_MODE=http 可退回旧的纯 HTTP 写法 (不推荐, 参数是伪造的)。
+
     python3 scripts/kuku.py
 
 Cookie 取环境变量 KUKU_COOKIE, 没有则读项目根目录 cookie.txt。
@@ -32,6 +38,12 @@ CHANNEL = "chunlei"
 DELAY = (4.0, 9.0)
 COOKIE_FILE = ROOT / "cookie.txt"
 SUMMARY_FILE = ROOT / "summary.txt"
+ACT_URL = f"{BASE}/operation/activitys/kukuPcSignAct/main"
+MODE = (os.environ.get("KUKU_MODE") or "browser").strip().lower()
+# 8002 = 账号/环境被风控 ("账号异常，无法参与活动"), 不是签到逻辑错误, 单独标记
+RISK_ERRNO = {8002}
+# 只有风控、没有其他致命问题时的退出码, workflow 据此打 warning 而不是让 job 变红
+EXIT_RISK = 3
 
 
 GENFLOW_QUERY = {
@@ -87,6 +99,7 @@ RESULT = {
     "lottery": [],
     "errors": [],
     "fatal": None,
+    "risk": False,
 }
 
 
@@ -138,6 +151,32 @@ def bad(msg):
 
 def kv(label, value, w=10):
     print(f"  {C.D}{pad(label, w)}{C.X} {value}")
+
+
+_REQ_ID = re.compile(
+    r"[,，;；]?\s*['\"]?(?:request_?id|requestId|logid)['\"]?\s*[:=]\s*['\"]?[\w-]+['\"]?",
+    re.I,
+)
+
+
+def strip_reqid(s):
+    """汇总 / 推送里去掉 request_id 之类每次都变的噪音。"""
+    return _REQ_ID.sub("", str(s)).strip()
+
+
+def errtext(r):
+    """接口错误的可读描述: 优先 errmsg, 再 show_msg; 8002 记为风控。"""
+    if not isinstance(r, dict):
+        return strip_reqid(r)
+    no = r.get("errno", r.get("_http"))
+    try:
+        if int(no) in RISK_ERRNO:
+            RESULT["risk"] = True
+    except (TypeError, ValueError):
+        pass
+    msg = r.get("errmsg") or r.get("show_msg") or r.get("_err") or r.get("_text") or ""
+    msg = strip_reqid(msg)
+    return f"{msg} (errno {no})" if msg else f"errno {no}"
 
 
 class Kuku:
@@ -433,6 +472,263 @@ class Kuku:
             time.sleep(interval)
 
 
+# ─────────────────────────── 真浏览器 ───────────────────────────
+
+# 活动页静态资源域名; 个别机器的 DNS 解析不了 *.cdn.bcebos.com 时用 DoH 兜底
+STATIC_HOSTS = (
+    "staticplat.cdn.bcebos.com",
+    "staticiot.cdn.bcebos.com",
+    "efe-h2.cdn.bcebos.com",
+)
+
+# 在活动页里找前端 api 模块 (webpack), 返回 {导出名: 函数名} 映射
+_JS_FIND_API = r"""() => {
+  let req;
+  self.webpackChunkprofit_center.push([[Symbol('kuku')], {}, (r) => { req = r; }]);
+  window.__kukuReq = req;
+  for (const id of Object.keys(req.m)) {
+    const src = String(req.m[id]);
+    if (!src.includes('postLotteryCommit') || !src.includes('httpPost')) continue;
+    const m = src.match(/__webpack_require__\.d\(__webpack_exports__,\{([^;]*?)\}\)/);
+    if (!m) continue;
+    const map = {};
+    for (const p of m[1].matchAll(/([\w$]+):function\(\)\{return ([\w$]+)\}/g)) map[p[2]] = p[1];
+    if (map.httpPost) { window.__kukuApi = req(id); return {id, map}; }
+  }
+  return null;
+}"""
+
+_JS_CALL = r"""async ([fn, args]) => {
+  try {
+    const r = await window.__kukuApi[fn](...args);
+    if (r instanceof Error) return {_err: String(r.message || r)};
+    return r;
+  } catch (e) { return {_err: String(e && e.message || e)}; }
+}"""
+
+_JS_FETCH = r"""async ([method, url, body, form]) => {
+  try {
+    const opt = {method, credentials: 'include', headers: {'X-Requested-With': 'XMLHttpRequest',
+                 'Accept': 'application/json, text/plain, */*'}};
+    if (body !== null) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+    else if (form !== null) { opt.headers['Content-Type'] = 'application/x-www-form-urlencoded'; opt.body = new URLSearchParams(form).toString(); }
+    const r = await fetch(url, opt);
+    const t = await r.text();
+    try { return JSON.parse(t); } catch (e) { return {_http: r.status, _text: t.slice(0, 300)}; }
+  } catch (e) { return {_err: String(e && e.message || e)}; }
+}"""
+
+
+def _doh(host):
+    """DNS over HTTPS 查 A 记录, 只在系统 DNS 解析失败时用。"""
+    for url, hdr in (
+        ("https://dns.google/resolve", {}),
+        ("https://cloudflare-dns.com/dns-query", {"accept": "application/dns-json"}),
+    ):
+        try:
+            j = requests.get(url, params={"name": host, "type": "A"}, headers=hdr, timeout=10).json()
+            ips = [a["data"] for a in j.get("Answer") or [] if a.get("type") == 1]
+            if ips:
+                return ips[0]
+        except Exception:
+            continue
+    return None
+
+
+def _resolver_rules():
+    import socket
+
+    rules = []
+    for h in STATIC_HOSTS:
+        try:
+            socket.gethostbyname(h)
+        except OSError:
+            ip = _doh(h)
+            if ip:
+                rules.append(f"MAP {h} {ip}")
+    return ", ".join(rules)
+
+
+class Browser:
+    """Playwright 真浏览器: 带 Cookie 打开活动页, 用前端自己的请求实例发写请求。"""
+
+    def __init__(self, cookie, headless=True):
+        self.cookie = cookie
+        self.headless = headless
+        self.pw = self.browser = self.ctx = self.page = None
+        self.api = {}
+        self.signin_resp = None
+
+    def _cookies(self):
+        out = []
+        for part in self.cookie.split(";"):
+            if "=" not in part:
+                continue
+            k, v = part.strip().split("=", 1)
+            if k.strip():
+                out.append({"name": k.strip(), "value": v.strip(), "domain": ".baidu.com", "path": "/"})
+        return out
+
+    def start(self):
+        from playwright.sync_api import sync_playwright
+
+        args = ["--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage"]
+        if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0:
+            args.append("--no-sandbox")
+        rules = _resolver_rules()
+        if rules:
+            args.append(f"--host-resolver-rules={rules}")
+        self.pw = sync_playwright().start()
+        try:  # 新版 headless (完整 chromium), 指纹比 headless shell 更接近真人
+            self.browser = self.pw.chromium.launch(headless=self.headless, channel="chromium", args=args)
+        except Exception:
+            self.browser = self.pw.chromium.launch(headless=self.headless, args=args)
+        ua = self.browser.version  # e.g. 147.0.7727.15
+        ua = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Chrome/{ua.split('.')[0]}.0.0.0 Safari/537.36"
+        )
+        self.ctx = self.browser.new_context(
+            user_agent=ua,
+            viewport={"width": 1440, "height": 900},
+            locale="zh-CN",
+            timezone_id="Asia/Shanghai",
+        )
+        self.ctx.add_cookies(self._cookies())
+        self.page = self.ctx.new_page()
+        self.page.goto(ACT_URL, wait_until="domcontentloaded", timeout=60000)
+        self.page.wait_for_selector("button.pc-sign-btn", timeout=45000)
+        self.page.wait_for_timeout(2500)
+        found = self.page.evaluate(_JS_FIND_API)
+        if not found:
+            raise RuntimeError("活动页里没找到前端 api 模块, 页面可能改版了")
+        self.api = found["map"]
+        return self
+
+    def js_token(self):
+        tok = self.page.evaluate("() => window.jsToken || null")
+        if not tok and "getJsToken" in self.api:
+            self.call("getJsToken")
+            tok = self.page.evaluate("() => window.jsToken || null")
+        return tok or ""
+
+    def button_text(self):
+        try:
+            return self.page.locator("button.pc-sign-btn").first.inner_text().strip()
+        except Exception:
+            return ""
+
+    def click_signin(self):
+        """点「立即签到」并从 network 捞 signin 的响应; 按钮显示已签时返回 None。"""
+        txt = self.button_text()
+        if not txt or "已签" in txt:
+            return None
+        with self.page.expect_response(
+            lambda r: "/act/v2/kukuai30/signin" in r.url, timeout=30000
+        ) as info:
+            self.page.locator("button.pc-sign-btn").first.click()
+        resp = info.value
+        try:
+            j = resp.json()
+        except Exception:
+            j = {"_http": resp.status, "_text": (resp.text() or "")[:300]}
+        self.signin_resp = j
+        self.page.wait_for_timeout(1500)
+        return j
+
+    def call(self, name, *args):
+        """调用前端 api 模块里的函数 (如 httpPost / postLotteryCommit)。"""
+        key = self.api.get(name)
+        if not key:
+            return {"_err": f"前端没有 {name}"}
+        return self.page.evaluate(_JS_CALL, [key, list(args)])
+
+    def post(self, path, params=None, data=None):
+        """走前端 httpPost: urlMap 里的接口由前端拦截器补真实 jt / jsToken / js_env。"""
+        return self.call("httpPost", {"url": path}, data or {}, {"params": params or {}})
+
+    def fetch(self, method, path, params=None, body=None, form=None):
+        url = path if path.startswith("http") else BASE + path
+        if params:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+        return self.page.evaluate(_JS_FETCH, [method, url, body, form])
+
+    def close(self):
+        for obj, fn in ((self.ctx, "close"), (self.browser, "close"), (self.pw, "stop")):
+            try:
+                if obj:
+                    getattr(obj, fn)()
+            except Exception:
+                pass
+
+
+class BrowserKuku(Kuku):
+    """查询沿用 Kuku (requests); 签到、领奖、补签、抽奖、任务上报全部走真浏览器。"""
+
+    def __init__(self, cookie, headless=True):
+        super().__init__(cookie)
+        self.b = Browser(cookie, headless=headless).start()
+
+    def js_token(self):
+        return self.b.js_token()
+
+    def signin(self):
+        r = self.b.click_signin()
+        if r is None:  # 按钮不可点 (已签/改版), 退回前端请求实例
+            r = self.b.post("/act/v2/kukuai30/signin", {"tid": TID})
+        return r
+
+    def claimreward(self, day):
+        return self.b.post("/act/v2/kukuai30/claimreward", {"tid": TID, "day": day})
+
+    def makeuptask(self, date, platform="web"):
+        return self.b.post(
+            "/act/v2/kukuai30/makeuptask", {"tid": TID, "date": date, "platform": platform}
+        )
+
+    def lottery_draw(self, cnt=1):
+        return self.b.call("postLotteryCommit", {"tid": LOTTERY_TID, "cnt": cnt})
+
+    def genflow(self, path, body=None, extra=None):
+        q = dict(GENFLOW_QUERY)
+        q.update(self.account())
+        if extra:
+            q.update(extra)
+        return self.b.fetch("POST", path, q, body=body or {})
+
+    def task_complete(self, task_from, event_type, task_id_str, session_id=None):
+        body = {
+            "task_from": task_from,
+            "event_type": event_type,
+            "task_id_str": task_id_str,
+            "app_id": APP_ID,
+            "clienttype": CLIENTTYPE,
+            "version": VERSION,
+        }
+        if session_id:
+            body["session_id"] = session_id
+        extra = {}
+        tok = self.js_token()
+        if tok:  # 没拿到就整个省略, 不传空串
+            extra["jsToken"] = tok
+        return self.genflow("/api/genflowpro/activity/taskcomplete", body, extra=extra)
+
+    def browse_knowledge(self, times=3, interval=1.0):
+        for _ in range(times):
+            self.b.fetch("GET", "/api/kukuknowledge/feed", dict(GENFLOW_QUERY))
+            time.sleep(interval)
+
+    def close(self):
+        self.b.close()
+
+
+def make_client(cookie):
+    """按 KUKU_MODE 建客户端; 浏览器起不来时报错, 不悄悄退回伪造参数的 HTTP。"""
+    if MODE == "http":
+        return Kuku(cookie)
+    return BrowserKuku(cookie, headless=os.environ.get("KUKU_HEADFUL") != "1")
+
+
 def wait(tag):
     d = random.uniform(*DELAY)
     print(f"  {C.D}· 等待 {d:.1f}s ({tag}){C.X}")
@@ -457,7 +753,7 @@ def do_sign(k, home):
         ok(f"签到成功: {json.dumps(r, ensure_ascii=False)[:120]}")
         RESULT["sign"] = "ok"
     else:
-        bad(f"签到失败: {r.get('show_msg') or r}")
+        bad(f"签到失败: {errtext(r)}")
         RESULT["sign"] = "fail"
 
 
@@ -482,7 +778,7 @@ def do_claim(k, home):
             ok(f"连签 {d} 天 {pad(prize, 16)} 领取成功")
             RESULT["claims"].append(f"连签{d}天 {prize} 已领")
         else:
-            bad(f"连签 {d} 天领取失败: {r.get('show_msg') or r.get('errno')}")
+            bad(f"连签 {d} 天领取失败: {errtext(r)}")
 
 
 def do_makeup(k, home):
@@ -496,7 +792,7 @@ def do_makeup(k, home):
         t = k.makeuptask(d)
         task = (t.get("data") or {}).get("task") or {}
         if t.get("errno") != 0 or not task:
-            bad(f"{d} 取任务失败: {t.get('show_msg') or t.get('errno')}")
+            bad(f"{d} 取任务失败: {errtext(t)}")
             continue
         ttype = str(task.get("task_type"))
         label = task.get("task_name") or ttype
@@ -523,7 +819,7 @@ def do_makeup(k, home):
             RESULT["tasks"].append(f"补签{d} {label} 成功")
         else:
             bad(
-                f"{d}  {pad(label, 24)} 核销失败: {r.get('show_msg') or r.get('errno')}"
+                f"{d}  {pad(label, 24)} 核销失败: {errtext(r)}"
             )
 
 
@@ -531,7 +827,7 @@ def do_tasks(k):
     section("做任务")
     j = k.tasklist()
     if j.get("errno") != 0:
-        bad(f"拉取任务列表失败: {j}")
+        bad(f"拉取任务列表失败: {errtext(j)}")
         return
     for t in j["result"]["list"]:
         ttype = str(t["task_type"])
@@ -569,7 +865,7 @@ def do_tasks(k):
                 ok(f"{pad(name, 26)} {i}/{cap} → {i + 1}/{cap}{_cleanup_tail(k, sess)}")
                 RESULT["tasks"].append(f"{name} {i + 1}/{cap}")
             else:
-                bad(f"{pad(name, 26)} 上报失败: {r.get('show_msg') or r.get('errno')}")
+                bad(f"{pad(name, 26)} 上报失败: {errtext(r)}")
                 break
 
 
@@ -583,7 +879,7 @@ def do_lottery(k):
         wait(f"抽奖 {i + 1}/{cnt}")
         r = k.lottery_draw(1)
         if r.get("errno") != 0:
-            bad(f"第 {i + 1} 次失败: {r.get('show_msg') or r.get('errno')}")
+            bad(f"第 {i + 1} 次失败: {errtext(r)}")
             break
         for item in r.get("data") or []:
             gift = item.get("gift") or {}
@@ -628,8 +924,10 @@ def write_summary():
         lines.append("- 抽奖: " + "；".join(RESULT["lottery"]))
     elif a is not None:
         lines.append("- 抽奖: 无中奖或无可抽次数")
+    if RESULT.get("risk"):
+        lines.append("- 风控: ⚠️ 接口返回 8002「账号异常，无法参与活动」，是账号/出口 IP 被风控，不是 Cookie 失效")
     if RESULT["errors"]:
-        lines.append("- 错误: " + "；".join(RESULT["errors"][:8]))
+        lines.append("- 错误: " + "；".join(strip_reqid(e) for e in RESULT["errors"][:8]))
     out = "\n".join(lines) or "本次运行无结果输出"
     try:
         SUMMARY_FILE.write_text(out, encoding="utf-8")
@@ -642,10 +940,18 @@ def main():
     t0 = time.time()
     banner()
     try:
-        k = Kuku(load_cookie())
+        cookie = load_cookie()
     except SystemExit as e:
         RESULT["fatal"] = str(e)
         print(f"{C.R}{e}{C.X}")
+        write_summary()
+        sys.exit(1)
+    try:
+        k = make_client(cookie)
+        print(f"  {C.D}· 模式: {MODE}{C.X}")
+    except Exception as e:
+        RESULT["fatal"] = f"浏览器启动或打开活动页失败: {type(e).__name__}: {strip_reqid(e)[:200]}"
+        bad(RESULT["fatal"])
         write_summary()
         sys.exit(1)
 
@@ -706,14 +1012,22 @@ def main():
             ),
         ]
 
+    if hasattr(k, "close"):
+        k.close()
+
     summary = write_summary()
     print(f"\n{C.B}▌ 汇总{C.X}\n{summary}")
     print(f"\n  {C.D}耗时 {time.time() - t0:.1f}s{C.X}\n")
 
-    # 核心判定: 最终未签到 => 非零退出, 让 Actions 变红
+    if RESULT.get("risk") and os.environ.get("GITHUB_ACTIONS") == "true":
+        print("::warning::库库返回 8002「账号异常，无法参与活动」(风控)，不是签到脚本失败")
+
+    # 核心判定: 最终未签到 => 非零退出; 只是被风控 (8002) 时用 EXIT_RISK, workflow 打 warning
     final_signed = bool(home2.get("signed_today")) if home2 else False
-    if RESULT["fatal"] or not final_signed:
+    if RESULT["fatal"]:
         sys.exit(1)
+    if not final_signed:
+        sys.exit(EXIT_RISK if RESULT.get("risk") else 1)
 
 
 if __name__ == "__main__":
