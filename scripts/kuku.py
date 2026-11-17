@@ -474,7 +474,11 @@ class Kuku:
 
 # ─────────────────────────── 真浏览器 ───────────────────────────
 
-# 活动页静态资源域名; 个别机器的 DNS 解析不了 *.cdn.bcebos.com 时用 DoH 兜底
+# 活动页静态资源域名 (活动页的 js/css 全在这里, 加载不了就不会出现签到按钮)。
+# 2026-11 起这几个域名都 CNAME 到 *.a.bdydns.com (百度 GSLB), 有的出口的 DNS 解析这一跳总是 SERVFAIL;
+# 而有的出口 (比如 maya-vm 的网关) 只放行它自己的 DNS 解析出来的 IP, 直接用 DoH 查到的 IP 会被拒连。
+# 所以: 先用系统 DNS; 不行就用 DoH 拿到 CNAME 链, 再用系统 DNS 解析链上靠后的名字 (让出口认这个 IP),
+# 最后把域名钉到这个 IP 上交给浏览器 (--host-resolver-rules), 浏览器自己就不用再解析了。
 STATIC_HOSTS = (
     "staticplat.cdn.bcebos.com",
     "staticiot.cdn.bcebos.com",
@@ -494,6 +498,31 @@ _JS_FIND_API = r"""() => {
     const map = {};
     for (const p of m[1].matchAll(/([\w$]+):function\(\)\{return ([\w$]+)\}/g)) map[p[2]] = p[1];
     if (map.httpPost) { window.__kukuApi = req(id); return {id, map}; }
+  }
+  // 2026-11 改版后: 请求封装在一个导出名全被压缩的模块里, 按用到的接口常量反查
+  for (const id of Object.keys(req.m)) {
+    const src = String(req.m[id]);
+    if (!src.includes('API_LOTTERY_COMMIT') || !src.includes('setGlobalHtjConfig')) continue;
+    const m = src.match(/\.d\([\w$]+,\{([^;]*?)\}\)/);
+    if (!m) continue;
+    const exp = {};
+    for (const p of m[1].matchAll(/([\w$]+):function\(\)\{return ([\w$]+)\}/g)) exp[p[2]] = p[1];
+    const map = {};
+    const li = src.indexOf('API_LOTTERY_COMMIT');
+    const before = src.slice(0, li);
+    const defs = [...before.matchAll(/[,;]([\w$]+)=function\(\)\{/g)];
+    if (defs.length && exp[defs[defs.length - 1][1]]) map.postLotteryCommit = exp[defs[defs.length - 1][1]];
+    const api = Object.assign({}, req(id));
+    // httpPost(apiDef, data, config): 用模块里同一个带反作弊拦截器的 axios 实例重建
+    const axMod = src.match(/[\w$]+=\(0,([\w$]+)\.A\)\(([\w$]+)\.A\),/);
+    const reqMap = {};
+    for (const p of src.matchAll(/([\w$]+)=e\((\d+)\)/g)) reqMap[p[1]] = p[2];
+    if (axMod && reqMap[axMod[1]] && reqMap[axMod[2]]) {
+      const inst = req(reqMap[axMod[1]]).A(req(reqMap[axMod[2]]).A);
+      api.__httpPost = async (def, data, cfg) => { const r = await inst.post(def.url, data || {}, cfg || {}); return r instanceof Error ? r : r.data; };
+      map.httpPost = '__httpPost';
+    }
+    if (map.httpPost && map.postLotteryCommit) { window.__kukuApi = api; return {id, map}; }
   }
   return null;
 }"""
@@ -519,34 +548,79 @@ _JS_FETCH = r"""async ([method, url, body, form]) => {
 }"""
 
 
+# 每个静态域名最后钉到了哪个 IP、怎么来的; 打不开活动页时写进报错
+STATIC_RESOLVE = {}
+
+
 def _doh(host):
-    """DNS over HTTPS 查 A 记录, 只在系统 DNS 解析失败时用。"""
+    """DNS over HTTPS 查 A 记录, 返回 (CNAME 链上的名字, IP 列表); 只在系统 DNS 解析失败时用。"""
     for url, hdr in (
         ("https://dns.google/resolve", {}),
         ("https://cloudflare-dns.com/dns-query", {"accept": "application/dns-json"}),
     ):
         try:
             j = requests.get(url, params={"name": host, "type": "A"}, headers=hdr, timeout=10).json()
-            ips = [a["data"] for a in j.get("Answer") or [] if a.get("type") == 1]
+            ans = j.get("Answer") or []
+            chain = [a["data"].rstrip(".") for a in ans if a.get("type") == 5]
+            ips = [a["data"] for a in ans if a.get("type") == 1]
             if ips:
-                return ips[0]
+                return chain, ips
         except Exception:
             continue
+    return [], []
+
+
+def _sys_ipv4(host, tries=2, gap=1.5):
+    """用系统 DNS 解析 IPv4, 失败返回 None。"""
+    import socket
+
+    for i in range(tries):
+        try:
+            for info in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
+                return info[4][0]
+        except OSError:
+            pass
+        if i + 1 < tries:
+            time.sleep(gap)
     return None
 
 
 def _resolver_rules():
-    import socket
-
     rules = []
+    STATIC_RESOLVE.clear()
     for h in STATIC_HOSTS:
-        try:
-            socket.gethostbyname(h)
-        except OSError:
-            ip = _doh(h)
-            if ip:
-                rules.append(f"MAP {h} {ip}")
+        ip, via = _sys_ipv4(h), "系统 DNS"
+        if not ip:
+            chain, doh_ips = _doh(h)
+            for name in reversed(chain):  # 从链尾往前, 用系统 DNS 解析, 让出口放行这个 IP
+                ip = _sys_ipv4(name)
+                if ip:
+                    via = f"系统 DNS 解析不了, 改解析 CNAME {name}"
+                    break
+            if not ip and doh_ips:
+                ip, via = doh_ips[0], "只有 DoH 查到, 出口可能拒连"
+        STATIC_RESOLVE[h] = (ip, via if ip else "系统 DNS 和 DoH 都解析失败")
+        print(f"  {C.D}· 静态资源 {h} → {ip or '-'} ({STATIC_RESOLVE[h][1]}){C.X}", file=sys.stderr)
+        if ip:  # 系统 DNS 能解析也钉上: 浏览器自己再解析一次时可能又碰上 SERVFAIL
+            rules.append(f"MAP {h} {ip}")
     return ", ".join(rules)
+
+
+def _load_fail_reason(failed):
+    """活动页没出签到按钮时, 把静态资源加载失败的情况拼成一句人能看懂的话。"""
+    import collections
+
+    cnt = collections.Counter(failed)
+    parts = [f"{h} {err} ×{n}" for (h, err), n in cnt.most_common(4)]
+    res = [f"{h}→{ip or '无'}({via})" for h, (ip, via) in STATIC_RESOLVE.items() if h in {k[0] for k in cnt}]
+    msg = "活动页 45 秒内没出现签到按钮"
+    if parts:
+        msg += "，静态资源加载失败：" + "；".join(parts)
+        if res:
+            msg += "。解析情况：" + "；".join(res)
+    else:
+        msg += "，静态资源都加载了，可能是页面改版或接口慢"
+    return msg
 
 
 class Browser:
@@ -596,8 +670,20 @@ class Browser:
         )
         self.ctx.add_cookies(self._cookies())
         self.page = self.ctx.new_page()
+        failed = []
+        self.page.on(
+            "requestfailed",
+            lambda r: failed.append(
+                (urllib.parse.urlparse(r.url).hostname, (r.failure or "").split(" ")[0])
+            ) if r.resource_type in ("script", "stylesheet") else None,
+        )
         self.page.goto(ACT_URL, wait_until="domcontentloaded", timeout=60000)
-        self.page.wait_for_selector("button.pc-sign-btn", timeout=45000)
+        try:
+            self.page.wait_for_selector("button.pc-sign-btn", timeout=45000)
+        except Exception as e:
+            if "Timeout" not in type(e).__name__:
+                raise
+            raise RuntimeError(_load_fail_reason(failed)) from None
         self.page.wait_for_timeout(2500)
         found = self.page.evaluate(_JS_FIND_API)
         if not found:
@@ -667,7 +753,12 @@ class BrowserKuku(Kuku):
 
     def __init__(self, cookie, headless=True):
         super().__init__(cookie)
-        self.b = Browser(cookie, headless=headless).start()
+        b = Browser(cookie, headless=headless)
+        try:
+            self.b = b.start()
+        except Exception:
+            b.close()  # 不关的话重试时 sync_playwright 会报 "inside the asyncio loop", 把真正的错误盖掉
+            raise
 
     def js_token(self):
         return self.b.js_token()
